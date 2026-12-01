@@ -982,9 +982,28 @@ body.arrastrando-on .res{pointer-events:none}
   .mov-ayuda{border-left:3px solid var(--oro);background:var(--panel2);
     padding:11px 13px;margin:14px 0 0;font-size:12px;line-height:1.45;color:var(--dim)}
   .mov-ayuda b{color:var(--tinta);font-weight:600}
+
+  /* Con ocho columnas la tabla de facturas se sale de la pantalla y el
+     botón de cobrar, que es lo que más se toca, quedaba fuera. Se esconden
+     vehículo, base e IVA: siguen estando al abrir la factura. */
+  #tb-fac th:nth-child(4), #tb-fac td:nth-child(4),
+  #tb-fac th:nth-child(5), #tb-fac td:nth-child(5),
+  #tb-fac th:nth-child(6), #tb-fac td:nth-child(6){display:none}
+  #tb-fac td [data-cobrar]{white-space:normal;padding:8px 9px;font-size:11.5px}
 }
 .aviso-mes{display:block;margin-top:6px;font-family:var(--mono);font-size:10.5px;
   letter-spacing:.04em;color:var(--oro);min-height:14px}
+.pill.ok{background:#EEF5EF;border-color:#C2D8C5;color:#4C7A52}
+.pill.lig{background:var(--oro-suave);border-color:var(--oro-claro);color:var(--oro)}
+.bloque-cobro{margin-top:18px;padding-top:16px;border-top:1px solid var(--linea)}
+.cuenta-cobro{display:flex;align-items:center;gap:10px;cursor:pointer;
+  font-size:14px;user-select:none}
+.cuenta-cobro input{width:20px;height:20px;accent-color:var(--oro);cursor:pointer}
+#f-cob-datos{margin-top:14px}
+.nota-cobro{margin:10px 0 0;font-size:12px;line-height:1.45;color:var(--dim)}
+.nota-cobro b{color:var(--tinta);font-weight:600}
+.sub-hoja{margin:-6px 0 16px;font-family:var(--mono);font-size:11px;
+  letter-spacing:.04em;color:var(--dim)}
 
 </style>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
@@ -1535,7 +1554,29 @@ const cobrado = t => D.cobros.filter(c=>c.trabajoId===t.id).reduce((a,c)=>a+(c.i
    entre los coches donde se usó. Sirve para saber el margen real de cada uno. */
 const materialDe = t => (t.materiales||[]).reduce((a,m)=>a+(m.coste||0),0);
 const margenDe   = t => (t.presupuesto||0) - materialDe(t);
-const pendiente = t => Math.max(0,(t.presupuesto||0)-cobrado(t));
+/* Lo que el cliente paga de verdad. El presupuesto es la base y el IVA va
+   encima, salvo cliente intracomunitario, que va exento (igual que en la
+   factura, para que las dos cifras cuadren siempre). */
+const ivaDeTrabajo = t => {
+  const c = D.clientes.find(x => normNom(x.nombre) === normNom(t.cliente || ''));
+  return (c && c.intraUE) ? 0 : fiscal().iva;
+};
+const totalTrabajo = t => (t.presupuesto||0) * (1 + ivaDeTrabajo(t)/100);
+/* El pendiente se mide contra ese total, no contra la base: si no, el
+   botón Cobrar proponía 420 € de menos en cada 2.000 € de presupuesto.
+
+   Con una salvedad, y es importante: hasta ahora el panel proponía cobrar
+   la base, así que los trabajos ya cerrados tienen cargada la base. Medirlos
+   contra el total haría que todos aparecieran debiendo justo el IVA —avisos
+   falsos por todas partes y un repaso de meses que nadie necesita—. Por eso,
+   si ya cobró al menos la base, el trabajo se da por cerrado y no molesta.
+   Los que van a medias siguen pidiendo el resto, y los nuevos nacen ya con
+   el IVA en el botón, así que cuadran sin que nadie toque nada. */
+const pendiente = t => {
+  const co = cobrado(t), base = t.presupuesto || 0;
+  if(base > 0 && co >= base - 0.01) return 0;      // cerrado bajo la regla vieja
+  return Math.max(0, totalTrabajo(t) - co);
+};
 
 function ocupacion(desde,ventana){
   // ojo: no llamar 'plazas' a esta variable, taparia a la funcion plazas()
@@ -1703,7 +1744,7 @@ function vistaPlazasMovil(){
       const total = Math.max(1, t.dias);
       const hechos = Math.min(total, Math.max(1, diasEntre(ent, sel)+1));
       const co = D.cobros.filter(c=>c.trabajoId===t.id).reduce((a,c)=>a+(c.importe||0),0);
-      const pend = Math.max(0, (t.presupuesto||0) - co);
+      const pend = pendiente(t);          // contra el total con IVA
       h += `<button class="res ${t.estado}${t.avisarCliente?' avisar':''}${p.libre?' enreserva':''}" data-t="${t.id}">
         <span class="tira izq" data-tira="izq"></span>
         <span class="tira der" data-tira="der"></span>
@@ -2624,6 +2665,30 @@ function htmlPresupuesto(p){
   </article>`;
 }
 
+/* ── Enlace entre una factura y el dinero que ha entrado por ella ──────
+   Un cobro apunta a su factura con facturaId. Emitir no es cobrar: una
+   factura recién hecha nace pendiente, y solo pasa a cobrada cuando se
+   registra el ingreso. Los cobros antiguos no llevan facturaId y siguen
+   contando igual que siempre; aquí no se toca nada de lo ya cargado. */
+/* Aquí está la clave de todo. Si la factura está atada a un trabajo, su
+   dinero son los cobros DE ESE TRABAJO: los que Joaquín ya carga desde
+   Plazas. La factura no añade ingresos, solo pone nombre a lo que ya entró.
+   Si va suelta, cuenta sus propios cobros (los que crea su casilla "ya está
+   cobrada"). Así el mismo dinero no puede entrar dos veces. */
+const cobrosDeFactura = f => f.trabajoId
+  ? D.cobros.filter(c => c.trabajoId === f.trabajoId)
+  : D.cobros.filter(c => c.facturaId === f.id);
+const trabajoDeFactura = f => f.trabajoId
+  ? D.trabajos.find(t => t.id === f.trabajoId) : null;
+const facturaDeTrabajo = t => facturas().find(f => f.trabajoId === t.id);
+const cobradoFactura  = f => cobrosDeFactura(f).reduce((a,c)=>a+(c.importe||0), 0);
+const pendienteFactura = f => {
+  const t = totalesFactura(f).total;
+  if(t < 0) return 0;                       // un abono no se cobra, se devuelve
+  return Math.max(0, t - cobradoFactura(f));
+};
+const facturaCobrada = f => totalesFactura(f).total >= 0 && pendienteFactura(f) < 0.01;
+
 /* ─── vista de facturación ─────────────────────────────────────────── */
 function vistaFacturas(){
   const as = [...new Set(facturas().map(f=>aFecha(f.fecha).getFullYear()))].sort((a,b)=>b-a);
@@ -2662,6 +2727,16 @@ function vistaFacturas(){
       <input class="buscar" id="q-fac" placeholder="Buscar por cliente, vehículo o número…" autocomplete="off">
     </div>`;
 
+  /* Lo facturado y sin cobrar, a la vista: es lo que se pierde de seguir
+     cuando la factura se emite y el cobro se deja para luego. */
+  const pend = delAnio.filter(f=>!facturaCobrada(f) && totalesFactura(f).total > 0
+                                 && !f.trabajoId          // las de Plazas se cobran allí
+                                 && !facturas().find(x=>+x.rectificaA===+f.numero));
+  const totalPend = pend.reduce((a,f)=>a+pendienteFactura(f), 0);
+  if(totalPend > 0.01) h += `<div class="aviso"><b>${eur(totalPend)} € facturados sin cobrar</b>
+    en ${pend.length} factura${pend.length===1?'':'s'}. Toca «Pendiente» en la fila
+    para registrar el ingreso cuando el cliente pague.</div>`;
+
   if(!delAnio.length) return h + `<div class="vacio" style="border:1px solid var(--linea)">
     Todavía no hay facturas en ${anioSel}. La primera saldrá con el número ${proximoNumero()}.</div>`;
 
@@ -2670,6 +2745,7 @@ function vistaFacturas(){
       <th style="text-align:right">Base</th>
       <th style="text-align:right">IVA</th>
       <th style="text-align:right">Total</th>
+      <th>Cobro</th>
     </tr></thead><tbody>`
     + delAnio.map(f=>{
         const t=totalesFactura(f);
@@ -2681,15 +2757,64 @@ function vistaFacturas(){
             f.rectificaA?` <span class="pill">abono de ${esc(f.rectificaA)}</span>`:''}${
             anul?` <span class="pill sinf">anulada</span>`:''}</td>
           <td class="num" style="color:var(--dim)">${fCorta(aFecha(f.fecha))}</td>
-          <td>${esc(f.cliente||'—')}</td>
+          <td>${esc(f.cliente||'—')}${
+            f.trabajoId?' <span class="pill lig">de Plazas</span>':''}</td>
           <td style="color:var(--dim)">${esc(f.vehiculo||'—')}</td>
           <td class="num">${eur(t.base)} €</td>
           <td class="num" style="color:var(--dim)">${t.tipo?`${eur(t.iva)} €`:'exenta'}</td>
-          <td class="num"><b>${eur(t.total)} €</b></td></tr>`;
+          <td class="num"><b>${eur(t.total)} €</b></td>
+          <td>${anul || t.total < 0
+            ? '<span class="pill sinf">—</span>'
+            : facturaCobrada(f)
+              ? '<span class="pill ok">Cobrada</span>'
+              : f.trabajoId
+                ? `<span class="pill" title="El cobro se registra desde Plazas">Faltan ${eur(pendienteFactura(f))} €</span>`
+                : `<button class="btn mini" data-cobrar-fac="${f.id}"
+                     title="Registrar el ingreso de esta factura">Pendiente ${eur(pendienteFactura(f))} €</button>`
+          }</td></tr>`;
       }).join('')
     + `</tbody></table>`;
 
   return h;
+}
+
+/* Registrar el cobro de una factura que ya estaba emitida. Es el camino
+   para la factura que se hace hoy y se cobra la semana que viene. */
+function abrirCobroFactura(id){
+  const f = facturas().find(x=>x.id===id); if(!f) return;
+  const falta = pendienteFactura(f), ya = cobradoFactura(f);
+  $('#hojaC').innerHTML = `
+    <h3>Cobro de la factura ${esc(f.numero)}</h3>
+    <p class="sub-hoja">${esc(f.cliente||'Sin cliente')}${
+      f.vehiculo?' · '+esc(f.vehiculo):''} · total ${eur(totalesFactura(f).total)} €${
+      ya?` · ya cobrado ${eur(ya)} €`:''}</p>
+    <div class="fila2">
+      <div class="campo"><label for="fc-imp">Importe (€)</label>
+        <input id="fc-imp" type="number" step="0.01" inputmode="decimal"
+          value="${Math.round(falta*100)/100}"></div>
+      <div class="campo"><label for="fc-via">Cómo pagó</label>
+        <select id="fc-via">${VIAS_COBRO.map(v=>`<option${/transfer/i.test(v)?' selected':''}>${v}</option>`).join('')}</select></div>
+    </div>
+    <div class="campo"><label for="fc-fec">Fecha del cobro</label>
+      <input type="date" id="fc-fec" value="${aIso(hoy)}"></div>
+    <p class="nota-cobro">Si cobró solo una parte, pon lo que entró: la
+      factura seguirá marcada como pendiente por el resto.</p>
+    <div class="acc">
+      <button class="btn" type="button" data-cerrar>Cancelar</button>
+      <button class="btn pri" type="button" id="fc-ok">Registrar ingreso</button>
+    </div>`;
+  $('#hoja').classList.add('on');
+  enfocar('#fc-imp');
+  $('#fc-ok').addEventListener('click',()=>{
+    const imp = numero($('#fc-imp').value);
+    if(!(imp > 0)){ enfocar('#fc-imp'); return; }
+    const fecha = $('#fc-fec').value || aIso(hoy);
+    D.cobros.push({id:nid(), facturaId:f.id, importe:imp, via:$('#fc-via').value,
+      fecha, concepto:`Factura ${f.numero}${f.cliente?' · '+f.cliente:''}`,
+      facturado:true, trabajoId:null});   // va con factura aunque pague en efectivo
+    mostrarMovimiento(fecha, 'ing');     // que se vea dónde ha caído
+    cerrar(); guardar(); pintar();
+  });
 }
 
 /* ─── editor de factura ────────────────────────────────────────────── */
@@ -2745,7 +2870,41 @@ function abrirFactura(id, base){
       <div class="campo"><label for="f-mat">Matrícula</label>
         <input id="f-mat" value="${esc(f.matricula)}" placeholder="opcional" autocomplete="off"></div></div>
 
+    <div class="campo">
+      <label for="f-trab">Trabajo de Plazas al que pertenece</label>
+      <select id="f-trab">
+        <option value="">Factura suelta (sin trabajo)</option>
+        ${[...D.trabajos].sort((a,b)=>a.entra<b.entra?1:-1).map(t=>{
+          const otra = facturas().find(x=>x.trabajoId===t.id && x.id!==(editF2&&editF2.id));
+          return `<option value="${t.id}"${f.trabajoId===t.id?' selected':''}${otra?' disabled':''}>${
+            esc(t.coche)} · ${esc(t.cliente||'sin cliente')} · ${esc(t.servicio)} · ${
+            fCorta(aFecha(t.entra))}${otra?` — ya en la factura ${otra.numero}`:''}</option>`;
+        }).join('')}
+      </select>
+      <p class="nota-cobro" id="f-trab-nota"></p>
+    </div>
+
     <div class="cobros" id="f-lineas"></div>
+
+    ${editF2 ? '' : `<div class="bloque-cobro">
+      <label class="cuenta-cobro">
+        <input type="checkbox" id="f-cob">
+        <span>Ya está cobrada</span>
+      </label>
+      <div id="f-cob-datos" hidden>
+        <div class="fila2">
+          <div class="campo"><label for="f-cob-imp">Importe cobrado (€)</label>
+            <input id="f-cob-imp" type="number" step="0.01" inputmode="decimal"></div>
+          <div class="campo"><label for="f-cob-via">Cómo pagó</label>
+            <select id="f-cob-via">${VIAS_COBRO.map(v=>`<option${/transfer/i.test(v)?' selected':''}>${v}</option>`).join('')}</select></div>
+        </div>
+        <div class="campo"><label for="f-cob-fec">Fecha del cobro</label>
+          <input type="date" id="f-cob-fec" value="${aIso(hoy)}"></div>
+        <p class="nota-cobro">Si de este trabajo ya cobraste una señal y la
+          cargaste en Wallet, pon aquí <b>solo lo que falta</b>: si no, el
+          ingreso se cuenta dos veces.</p>
+      </div>
+    </div>`}
 
     <div class="acc">
       <button class="btn" type="button" data-cerrar>Cancelar</button>
@@ -2812,6 +2971,45 @@ function abrirFactura(id, base){
   pintarLineas();
   $('#f-ue').addEventListener('change',pintarTotales);
 
+  /* Atada a un trabajo, la factura no pregunta por el cobro: ese dinero se
+     lleva desde Plazas y preguntarlo aquí es justo lo que lo duplicaba. */
+  function pintarEnlace(){
+    const sel = $('#f-trab'); if(!sel) return;
+    const t = D.trabajos.find(x=>x.id===sel.value);
+    const bloque = document.querySelector('.bloque-cobro');
+    const nota = $('#f-trab-nota');
+    if(t){
+      if(bloque) bloque.hidden = true;
+      const co = D.cobros.filter(c=>c.trabajoId===t.id).reduce((a,c)=>a+(c.importe||0),0);
+      nota.innerHTML = co
+        ? `De este trabajo ya hay <b>${eur(co)} €</b> cobrados en Wallet.
+           La factura no vuelve a sumarlos: el dinero se sigue llevando desde Plazas.`
+        : `El dinero de este trabajo se registra desde <b>Plazas</b>, con el botón
+           Cobrar de su ficha. Esta factura no crea ningún ingreso.`;
+    }else{
+      if(bloque) bloque.hidden = false;
+      nota.textContent = 'Suelta: algo que no pasó por el taller, como un body kit encargado.';
+    }
+  }
+  $('#f-trab').addEventListener('change', pintarEnlace);
+  pintarEnlace();
+
+  /* El importe se propone solo con el total de la factura, pero se puede
+     cambiar: hay trabajos con señal cobrada por adelantado. */
+  const chkCob = $('#f-cob');
+  if(chkCob){
+    const totalAhora = () => {
+      const b = lineasF.reduce((a,l)=>a+(l.cantidad||1)*(l.precio||0), 0);
+      return b * (1 + ($('#f-ue').value==='1' ? 0 : fiscal().iva)/100);
+    };
+    chkCob.addEventListener('change',()=>{
+      const caja = $('#f-cob-datos');
+      caja.hidden = !chkCob.checked;
+      if(chkCob.checked && !numero($('#f-cob-imp').value))
+        $('#f-cob-imp').value = (Math.round(totalAhora()*100)/100) || '';
+    });
+  }
+
   $('#f-ok').addEventListener('click',()=>{
     const num = +$('#f-num').value || proximoNumero();
     const repe = facturas().find(x=>+x.numero===num && x.id!==(editF2&&editF2.id));
@@ -2823,12 +3021,35 @@ function abrirFactura(id, base){
       clienteCp: $('#f-cp').value.trim(), intraUE: $('#f-ue').value==='1',
       vehiculo: $('#f-veh').value.trim(), matricula: $('#f-mat').value.trim(),
       condiciones: f.condiciones || '',
+      /* El trabajo al que pertenece, o null si es una factura suelta. */
+      trabajoId: ($('#f-trab') && $('#f-trab').value) || null,
       lineas: lineasF.filter(l=>(l.desc||'').trim() || l.precio)
     };
     if(!d.lineas.length){ alert('Añade al menos un concepto.'); return; }
     let destino;
     if(editF2){ Object.assign(editF2, d); destino = editF2; }
     else { destino = Object.assign({id:nid()}, d); D.facturas.push(destino); }
+
+    /* El ingreso solo se crea si se ha marcado que está cobrada. Va por
+       transferencia/tarjeta salvo que se diga otra cosa, y queda enlazado
+       a la factura para que la fila deje de salir como pendiente. */
+    const chk = $('#f-cob');
+    if(chk && chk.checked && !d.trabajoId){
+      const imp = numero($('#f-cob-imp').value);
+      if(imp > 0) D.cobros.push({
+        id: nid(), facturaId: destino.id, importe: imp,
+        via: $('#f-cob-via').value, fecha: $('#f-cob-fec').value || aIso(hoy),
+        concepto: `Factura ${destino.numero}${destino.cliente?' · '+destino.cliente:''}`,
+        /* Lleva factura por definición, se pague como se pague: si esto
+           fuese por la vía, un cobro en efectivo de una factura emitida
+           dejaría su IVA fuera del 303. */
+        facturado: true,
+        trabajoId: null
+      });
+      /* Que el ingreso quede a la vista en Wallet, no dentro de un grupo
+         plegado: es la misma razón por la que se arreglaron los gastos. */
+      if(imp > 0) mostrarMovimiento($('#f-cob-fec').value || aIso(hoy), 'ing');
+    }
     cerrar(); guardar(); pintar();
     verFactura(destino.id);
   });
@@ -3446,7 +3667,7 @@ function abrirTrabajo(id, previo){
     const co=cobrado(editT), pe=pendiente(editT);
     cobrosHtml=`<div class="cobros">
       <label style="font-family:var(--mono);font-size:10px;letter-spacing:.09em;
-        text-transform:uppercase;color:var(--dim)">Cobros · ${eur(co)} € de ${eur(t.presupuesto)} €
+        text-transform:uppercase;color:var(--dim)">Cobros · ${eur(co)} € de ${eur(totalTrabajo(editT))} € con IVA
         ${pe>0?`<span class="saldo debe"> · faltan ${eur(pe)} €</span>`
           :(t.presupuesto>0?`<span class="saldo ok"> · cobrado</span>`:'')}</label>`
       + D.cobros.filter(c=>c.trabajoId===editT.id).map(c=>`<div class="cobro">
@@ -3550,7 +3771,15 @@ function abrirTrabajo(id, previo){
        la lista de cobros de abajo. */
     const yaCobrado = editT ? cobrado(editT) > 0 : false;
     if(!pideSena(serv) || yaCobrado){ cont.innerHTML=''; return; }
-    const mitad=Math.round((numero($('#t-pres').value))/2);
+    /* La mitad de lo que paga el cliente, no la mitad de la base: la señal
+       sirve para apartar material, y el material se paga con IVA. */
+    const baseAhora = numero($('#t-pres').value);
+    const ivaAhora = (()=>{
+      const nom = ($('#t-cli') && $('#t-cli').value) || (editT && editT.cliente) || '';
+      const c = D.clientes.find(x=>normNom(x.nombre)===normNom(nom));
+      return (c && c.intraUE) ? 0 : fiscal().iva;
+    })();
+    const mitad = Math.round(baseAhora * (1 + ivaAhora/100) / 2 * 100) / 100;
     cont.innerHTML = `<div class="sena">
       <label><input type="checkbox" id="s-cobrada"> Cobrar ${editT?'la':'ahora la'} señal del 50 %</label>
       <div class="mini-form" style="grid-template-columns:1fr 1fr">
@@ -4046,7 +4275,9 @@ function abrirAcciones(id){
       <span>${esc(t.servicio)}${t.cliente?' · '+esc(t.cliente):''}</span>
       <span>${plaza} · ${fCorta(aFecha(t.entra))} a ${fCorta(salida(t))} · ${t.dias} día${t.dias>1?'s':''}</span>
       ${t.avisarCliente?`<span class="acc-avisar">Se le cambió la fecha · falta avisarle</span>`:''}
-      ${t.presupuesto?`<span class="acc-eur">${eur(t.presupuesto)} €
+      ${t.presupuesto?`<span class="acc-eur">${ivaDeTrabajo(t)
+          ? `${eur(t.presupuesto)} € + IVA = ${eur(totalTrabajo(t))} €`
+          : `${eur(t.presupuesto)} € · exento de IVA`}
         ${co?` · cobrado ${eur(co)} €`:''}
         ${pend?`<b class="debe"> · faltan ${eur(pend)} €</b>`:(t.presupuesto?' · cobrado del todo':'')}</span>`:''}
     </div>
@@ -4071,6 +4302,8 @@ function abrirAcciones(id){
 
     <div class="acc">
       <button class="btn" type="button" data-cerrar>Cerrar</button>
+      <button class="btn" type="button" id="a-fac">${
+        facturaDeTrabajo(t) ? 'Ver factura '+facturaDeTrabajo(t).numero : 'Facturar'}</button>
       <button class="btn pri" type="button" id="a-edit">Editar todo</button>
     </div>`;
   $('#hoja').classList.add('on');
@@ -4095,6 +4328,27 @@ function abrirAcciones(id){
     if(pisados.length){ cerrar(); abrirConflicto(t, nuevos, pisados); return; }
     t.dias = nuevos; cerrar(); guardar(); pintar();
   }));
+
+  /* Facturar este trabajo: la factura nace ya atada, con el cliente, el
+     coche y el servicio puestos. Si ya tiene factura, la abre. */
+  const bfac = $('#a-fac');
+  if(bfac) bfac.addEventListener('click',()=>{
+    const ya = facturaDeTrabajo(t);
+    cerrar();
+    if(ya){ verFactura(ya.id); return; }
+    const cli = D.clientes.find(x=>normNom(x.nombre)===normNom(t.cliente||''));
+    const veh = cli && (cli.vehiculos||[]).find(v=>normNom(v.modelo)===normNom(t.coche||''));
+    abrirFactura(null, {
+      trabajoId: t.id,
+      cliente: t.cliente || '',
+      clienteNif: cli ? (cli.nif||'') : '', clienteDir: cli ? (cli.direccion||'') : '',
+      clienteCiudad: cli ? (cli.ciudad||'') : '', clienteCp: cli ? (cli.cp||'') : '',
+      intraUE: cli ? !!cli.intraUE : false,
+      vehiculo: t.coche || '', matricula: veh ? (veh.matricula||'') : '',
+      /* El presupuesto es la BASE: el IVA va encima, como en el catálogo. */
+      lineas: [{desc: t.servicio || '', cantidad: 1, precio: t.presupuesto || 0}]
+    });
+  });
 
   const cob=$('#hojaC').querySelector('[data-cobrar]');
   if(cob) cob.addEventListener('click',()=>{ cerrar(); abrirCobroRapido(t.id, +cob.dataset.cobrar); });
@@ -4654,6 +4908,12 @@ function pintar(){
   if(resSel) seleccionarRes(resSel);
   c.querySelectorAll('tr[data-t]').forEach(r=>r.addEventListener('click',()=>abrirTrabajo(r.dataset.t)));
   c.querySelectorAll('tr[data-g]').forEach(r=>r.addEventListener('click',()=>abrirGasto(r.dataset.g)));
+  /* data-cobrar-fac, no data-cobrar: ese nombre ya lo usa el botón Cobrar
+     de la ficha de un coche, y ahí el valor es un importe, no un id. */
+  c.querySelectorAll('[data-cobrar-fac]').forEach(b=>b.addEventListener('click',ev=>{
+    ev.stopPropagation();                 // la fila abre la factura; esto no
+    abrirCobroFactura(b.dataset.cobrarFac);
+  }));
   c.querySelectorAll('[data-anio]').forEach(b=>b.addEventListener('click',()=>{
     anioSel = +b.dataset.anio;
     if(vista==='dinero') periodo.anio = anioSel;   // en Wallet manda el periodo
